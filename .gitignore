@@ -1,0 +1,29 @@
+# === Build / Output ===
+*.ex5
+*.ex4
+compile_logs/
+configs/
+reports/
+results/
+
+# === IDE / OS ===
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# === Secrets & local ===
+context.md
+.env
+*.key
+*.pem
+*.secret
+
+# === Temporary ===
+*.log
+*.tmp
+
+# === Duplicate source files (only keep unique) ===
+# Duplicate names with hash suffix _[5hex] are tracked but ignored during batch ops
