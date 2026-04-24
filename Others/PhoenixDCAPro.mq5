@@ -1620,3 +1620,14 @@ void OnChartEvent(const int id,
    // Xử lý click nút Close All (sẽ bổ sung sau)
 }
 //+------------------------------------------------------------------+
+
+double OnTester()
+{
+   if(!MQLInfoInteger(MQL_TESTER)) return 0;
+
+   double profit = TesterStatistics(STAT_PROFIT);
+   double dd     = TesterStatistics(STAT_EQUITY_DD_RELATIVE);
+
+   if(dd > 0.0001) return profit / dd;
+   return profit;
+}
