@@ -16,7 +16,7 @@ param(
     [int]$Deposit = 10000,
     [string]$Leverage = "1:100",
     [ValidateSet("Off","Slow","Genetic")][string]$Optimization = "Off",
-    [ValidateSet("Balance","BalancePF","BalancePayoff","BalanceDD","BalanceRF","BalanceSharpe","Custom","Complex")][string]$Criterion = "Custom",
+    [ValidateSet("Balance","BalancePF","BalancePayoff","BalanceDD","BalanceRF","BalanceSharpe","Custom","Complex")][string]$Criterion = "Balance",
     [ValidateSet("EveryTick","OneMinOHLC","OpenOnly","MathCalc","EveryTickReal")][string]$Model = "OneMinOHLC",
     [ValidateSet("Off","Half","Third","Quarter","Custom")][string]$Forward = "Off",
     [string]$ForwardDate = "",

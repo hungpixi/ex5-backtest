@@ -10,6 +10,23 @@ param(
     [Parameter(Mandatory=$true)][string]$ReportPath
 )
 
+function To-DoubleValue {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return 0.0 }
+    $clean = $Value -replace '\s','' -replace ',','.'
+    $number = 0.0
+    [void][double]::TryParse($clean, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)
+    return $number
+}
+
+function To-IntValue {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return 0 }
+    $number = 0
+    [void][int]::TryParse(($Value -replace '\s',''), [ref]$number)
+    return $number
+}
+
 function Parse-MT5Report {
     param([string]$Path)
     
@@ -22,8 +39,9 @@ function Parse-MT5Report {
         return $null
     }
 
-    $content = Get-Content $htmPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-    if (-not $content) { $content = Get-Content $htmPath -Raw -ErrorAction SilentlyContinue }
+    $contentLines = Get-Content $htmPath -TotalCount 360 -Encoding UTF8 -ErrorAction SilentlyContinue
+    if (-not $contentLines) { $contentLines = Get-Content $htmPath -TotalCount 360 -ErrorAction SilentlyContinue }
+    $content = ($contentLines -join ' ') -replace '\r?\n',' '
 
     # Extract metrics using regex (MT5 HTML report format)
     $metrics = [ordered]@{
@@ -51,20 +69,24 @@ function Parse-MT5Report {
     }
 
     # MT5 report patterns (HTML table format)
-    $metrics.TotalNetProfit   = [double](Extract 'Total Net Profit.*?<td[^>]*>([-\d\s.,]+)')   -replace '\s','' -replace ',','.'
-    $metrics.GrossProfit      = [double](Extract 'Gross Profit.*?<td[^>]*>([-\d\s.,]+)')       -replace '\s','' -replace ',','.'
-    $metrics.GrossLoss        = [double](Extract 'Gross Loss.*?<td[^>]*>([-\d\s.,]+)')         -replace '\s','' -replace ',','.'
-    $metrics.ProfitFactor     = [double](Extract 'Profit Factor.*?<td[^>]*>([-\d\s.,]+)')      -replace '\s','' -replace ',','.'
-    $metrics.ExpectedPayoff   = [double](Extract 'Expected Payoff.*?<td[^>]*>([-\d\s.,]+)')    -replace '\s','' -replace ',','.'
-    $metrics.RecoveryFactor   = [double](Extract 'Recovery Factor.*?<td[^>]*>([-\d\s.,]+)')    -replace '\s','' -replace ',','.'
-    $metrics.SharpeRatio      = [double](Extract 'Sharpe Ratio.*?<td[^>]*>([-\d\s.,]+)')       -replace '\s','' -replace ',','.'
-    $metrics.TotalTrades      = [int](Extract 'Total Trades.*?<td[^>]*>(\d+)')
-    $metrics.MaxDrawdownPct   = [double](Extract 'Maximal Drawdown.*?<td[^>]*>.*?(\d+[.,]\d+)%') -replace ',','.'
-    $metrics.MaxDrawdownMoney = [double](Extract 'Maximal Drawdown.*?<td[^>]*>([-\d\s.,]+)')   -replace '\s','' -replace ',','.'
+    $metrics.EA               = Extract 'Expert:</td>\s*<td[^>]*><b>(.*?)</b>'
+    $metrics.Symbol           = Extract 'Symbol:</td>\s*<td[^>]*><b>(.*?)</b>'
+    $metrics.Period           = Extract 'Period:</td>\s*<td[^>]*><b>(.*?)</b>'
+    $metrics.Deposit          = To-DoubleValue (Extract 'Initial Deposit:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.TotalNetProfit   = To-DoubleValue (Extract 'Total Net Profit:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.GrossProfit      = To-DoubleValue (Extract 'Gross Profit:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.GrossLoss        = To-DoubleValue (Extract 'Gross Loss:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.ProfitFactor     = To-DoubleValue (Extract 'Profit Factor:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.ExpectedPayoff   = To-DoubleValue (Extract 'Expected Payoff:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.RecoveryFactor   = To-DoubleValue (Extract 'Recovery Factor:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.SharpeRatio      = To-DoubleValue (Extract 'Sharpe Ratio:</td>\s*<td[^>]*><b>([-\d\s.,]+)</b>')
+    $metrics.TotalTrades      = To-IntValue (Extract 'Total Trades:</td>\s*<td[^>]*><b>(\d+)</b>')
+    $metrics.MaxDrawdownPct   = To-DoubleValue (Extract 'Equity Drawdown Maximal:</td>\s*<td[^>]*><b>[-\d\s.,]+\s+\((\d+[.,]\d+)%\)</b>')
+    $metrics.MaxDrawdownMoney = To-DoubleValue (Extract 'Equity Drawdown Maximal:</td>\s*<td[^>]*><b>([-\d\s.,]+)')
     
     # Win rate calculation
-    $shortWins = [int](Extract 'Short Trades \(won %\).*?<td[^>]*>\d+.*?(\d+[.,]\d+)%')
-    $longWins  = [int](Extract 'Long Trades \(won %\).*?<td[^>]*>\d+.*?(\d+[.,]\d+)%')
+    $shortWins = To-DoubleValue (Extract 'Short Trades \(won %\).*?<td[^>]*>\d+.*?(\d+[.,]\d+)%')
+    $longWins  = To-DoubleValue (Extract 'Long Trades \(won %\).*?<td[^>]*>\d+.*?(\d+[.,]\d+)%')
     if ($shortWins -gt 0 -or $longWins -gt 0) {
         $metrics.WinRate = [math]::Round(($shortWins + $longWins) / 2, 2)
     }
@@ -74,7 +96,6 @@ function Parse-MT5Report {
 
 $result = Parse-MT5Report -Path $ReportPath
 if ($result) {
-    $result | Format-List
     return $result
 } else {
     Write-Error "Failed to parse report: $ReportPath"

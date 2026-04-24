@@ -20,7 +20,21 @@ param(
     [string]$Symbols = "XAUUSD",
     [string]$TFs = "M5",
     [string]$Model = "OneMinOHLC",
-    [int]$TimeoutMinutes = 30
+    [int]$TimeoutMinutes = 30,
+    [string]$SetFile = "",
+    [ValidateSet("Balance","BalancePF","BalancePayoff","BalanceDD","BalanceRF","BalanceSharpe","Custom","Complex")][string]$Criterion = "Balance",
+    [int]$RankMinTrades = 30,
+    [double]$RankMaxDD = 30.0,
+    [double]$RankMinPF = 1.2,
+    [double]$RankMinTradesPerDay = 0.0,
+    [int]$RankTestDays = 0,
+    [int]$MaxOptimizeInputs = 99,
+    [switch]$ExtractOptCache,
+    [switch]$RequireOptParse,
+    [string]$OptCacheDir = "",
+    [string]$OptArchiveDir = "",
+    [string]$BestSetName = "",
+    [int]$OptLookbackMinutes = 120
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,17 +58,141 @@ $MT5ReportDir = $TerminalDataDir
 $ConfigDir = "$BaseDir\configs"
 $ResultsDir = "$BaseDir\results"
 $LocalReportDir = "$BaseDir\reports"
+$TesterProfileDir = "$Mql5Root\Profiles\Tester"
 
 @($ConfigDir, $ResultsDir, $LocalReportDir) | ForEach-Object {
     if (-not (Test-Path $_)) { New-Item -ItemType Directory -Path $_ -Force | Out-Null }
 }
+if (-not (Test-Path $TesterProfileDir)) { New-Item -ItemType Directory -Path $TesterProfileDir -Force | Out-Null }
 
 # ══════════════════════════════════════════════
 # COMPILE (MetaEditor64 CLI)
 # ══════════════════════════════════════════════
+function Get-EASource {
+    param([string]$Name)
+    Get-ChildItem $BaseDir -Recurse -Filter "$Name.mq5" -File | Select-Object -First 1
+}
+
+function Test-EAHasOnTester {
+    param([System.IO.FileInfo]$Source)
+    if (-not $Source) { return $false }
+    return [bool](Select-String -Path $Source.FullName -Pattern 'double\s+OnTester\s*\(' -Quiet)
+}
+
+function Get-OptimizeInputCount {
+    param([string]$InputPath)
+    if (-not $InputPath -or -not (Test-Path $InputPath)) { return 0 }
+    $count = 0
+    foreach ($line in Get-Content $InputPath -ErrorAction SilentlyContinue) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\s*[;#]' -or $trimmed -notmatch '=') { continue }
+        $parts = $trimmed -split '\|\|'
+        if ($parts.Count -ge 5 -and $parts[-1].Trim().ToUpperInvariant() -eq 'Y') { $count++ }
+    }
+    return $count
+}
+
+function Assert-OptimizeInputLimit {
+    param([string]$InputPath)
+    $count = Get-OptimizeInputCount -InputPath $InputPath
+    if ($count -gt $MaxOptimizeInputs) {
+        Write-Error "Optimization has $count enabled inputs in $InputPath. Reduce to $MaxOptimizeInputs or fewer to avoid multi-hour MT5 runs."
+        return $false
+    }
+    if ($count -gt 0) {
+        Write-Host "  [OPTIMIZE] Enabled inputs: $count / $MaxOptimizeInputs" -ForegroundColor DarkGray
+    }
+    return $true
+}
+
+function Find-LatestOptimizationCache {
+    param([string]$Name, [string]$Sym, [string]$Timeframe, [datetime]$StartTime)
+    $cacheDir = if ($OptCacheDir) { $OptCacheDir } else { "$TerminalDataDir\Tester\cache" }
+    if (-not (Test-Path $cacheDir)) { return $null }
+    $minTime = $StartTime.AddMinutes(-[math]::Abs($OptLookbackMinutes))
+    $safeName = [regex]::Escape($Name)
+    $safeSym = [regex]::Escape($Sym)
+    $safeTf = [regex]::Escape($Timeframe)
+    Get-ChildItem $cacheDir -Filter "*.opt" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -ge $minTime } |
+        Where-Object { $_.Name -match $safeName -or ($_.Name -match $safeSym -and $_.Name -match $safeTf) } |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+}
+
+function New-OptimizationArchiveDir {
+    param([string]$Name, [string]$Sym, [string]$Timeframe)
+    $root = if ($OptArchiveDir) { $OptArchiveDir } else { "$ResultsDir\optimization_cache" }
+    $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $safe = ("${Name}_${Sym}_${Timeframe}_${stamp}" -replace '[\\/:*?"<>|]', '_')
+    $dir = Join-Path $root $safe
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    return $dir
+}
+
+function Resolve-OptimizationInputPath {
+    if ($SetFile -and (Test-Path $SetFile)) { return $SetFile }
+    $profileSet = Get-ChildItem $TesterProfileDir -Filter "$EAName*.set" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($profileSet) { return $profileSet.FullName }
+    return ""
+}
+
+function Export-OptimizationCacheResult {
+    param([string]$Name, [string]$Sym, [string]$Timeframe, [datetime]$StartTime)
+    if (-not $ExtractOptCache) { return $null }
+
+    $opt = Find-LatestOptimizationCache -Name $Name -Sym $Sym -Timeframe $Timeframe -StartTime $StartTime
+    if (-not $opt) {
+        $message = "No matching .opt cache found for $Name $Sym $Timeframe"
+        if ($RequireOptParse) { Write-Error $message }
+        Write-Warning "  [OPT] $message"
+        return $null
+    }
+
+    $archive = New-OptimizationArchiveDir -Name $Name -Sym $Sym -Timeframe $Timeframe
+    $sourceOpt = Join-Path $archive "source.opt"
+    Copy-Item $opt.FullName -Destination $sourceOpt -Force
+
+    $inputPath = Resolve-OptimizationInputPath
+    $metadata = [PSCustomObject]@{
+        EA = $Name
+        Symbol = $Sym
+        Period = $Timeframe
+        From = $From
+        To = $To
+        Criterion = $Criterion
+        Model = $Model
+        Deposit = $Deposit
+        SourceOpt = $opt.FullName
+        ArchivedOpt = $sourceOpt
+        InputsPath = $inputPath
+        StartedAt = $StartTime.ToString('o')
+        ArchivedAt = (Get-Date).ToString('o')
+    }
+    $metadata | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $archive "metadata.json") -Encoding UTF8
+
+    Write-Host "  [OPT] Cache archived: $sourceOpt" -ForegroundColor DarkGray
+    $parserArgs = @('-OptPath', $sourceOpt, '-OutDir', $archive, '-EAName', $Name, '-Symbol', $Sym, '-TF', $Timeframe)
+    if ($inputPath) { $parserArgs += @('-InputsPath', $inputPath) }
+    if ($RequireOptParse) { $parserArgs += '-Strict' }
+    $passFile = & "$BaseDir\opt_parser.ps1" @parserArgs
+    if (-not $passFile) { return $null }
+
+    $best = & "$BaseDir\rank_optimization_passes.ps1" -PassCsv $passFile.FullName -OutDir $archive -MinTrades $RankMinTrades -MaxDD $RankMaxDD -MinPF $RankMinPF -MinTradesPerDay $RankMinTradesPerDay -TestDays $RankTestDays
+    if (-not $best -or -not $inputPath) { return $null }
+
+    $outName = if ($BestSetName) { $BestSetName } else { "${Name}_${Sym}_${Timeframe}_best.set" }
+    $bestSet = Join-Path $archive ($outName -replace '[\\/:*?"<>|]', '_')
+    & "$BaseDir\write_set_from_pass.ps1" -InputsPath $inputPath -PassCsv (Join-Path $archive "optimization_ranked.csv") -PassId ([int]$best.Pass) -OutSetPath $bestSet | Out-Null
+    Copy-Item $bestSet -Destination "$ResultsDir\$(Split-Path $bestSet -Leaf)" -Force
+    Write-Host "  [OPT] Best generated set: $ResultsDir\$(Split-Path $bestSet -Leaf)" -ForegroundColor Green
+    return $bestSet
+}
+
 function Compile-EA {
     param([string]$Name)
-    $src = Get-ChildItem $BaseDir -Recurse -Filter "$Name.mq5" -File | Select-Object -First 1
+    $src = Get-EASource -Name $Name
     if (-not $src) { Write-Error "Source not found: $Name.mq5"; return $false }
 
     # Copy to MQL5\Experts
@@ -122,10 +260,22 @@ function Run-Backtest {
 
     Write-Host "  [BACKTEST] $Name @ $Sym $Timeframe (Opt: $OptMode)..." -ForegroundColor Yellow
 
+    $setName = ""
+    if ($SetFile) {
+        if (-not (Test-Path $SetFile)) {
+            Write-Warning "  [SET] File not found: $SetFile"
+        } else {
+            $setName = Split-Path $SetFile -Leaf
+            Copy-Item $SetFile -Destination "$TesterProfileDir\$setName" -Force
+            Write-Host "  [SET] $TesterProfileDir\$setName" -ForegroundColor DarkGray
+            if ($OptMode -ne "Off" -and -not (Assert-OptimizeInputLimit -InputPath "$TesterProfileDir\$setName")) { return $null }
+        }
+    }
+
     # Generate INI (report path will be "reports\<name>" relative to MT5 install dir)
     $iniFile = & "$BaseDir\ini_generator.ps1" -EAName $Name -Symbol $Sym -TF $Timeframe `
-        -From $From -To $To -Deposit $Deposit -Optimization $OptMode -Model $Model `
-        -OutputDir $ConfigDir
+        -From $From -To $To -Deposit $Deposit -Optimization $OptMode -Criterion $Criterion -Model $Model `
+        -SetFile $setName -OutputDir $ConfigDir
 
     Write-Host "  [CONFIG] $iniFile" -ForegroundColor DarkGray
 
@@ -329,19 +479,29 @@ switch ($Mode) {
     }
     "Optimize" {
         if (-not $EAName) { Write-Error "Specify -EAName"; return }
+        $src = Get-EASource -Name $EAName
+        if ($Criterion -eq "Custom" -and -not (Test-EAHasOnTester -Source $src)) {
+            Write-Error "Custom optimization requires double OnTester() in $EAName.mq5. Add OnTester() to the source or rerun with -Criterion BalanceDD."
+            return
+        }
         if (-not (Compile-EA -Name $EAName)) { Write-Error "Compile failed"; return }
-        Write-Host "  Running Genetic Optimization..." -ForegroundColor Magenta
+        Write-Host "  Running Genetic Optimization (Criterion: $Criterion)..." -ForegroundColor Magenta
+        $optStartTime = Get-Date
         $report = Run-Backtest -Name $EAName -Sym $Symbol -Timeframe $TF -OptMode "Genetic"
         if ($report) {
             $result = Parse-Report -ReportPath $report -Name $EAName -Sym $Symbol -Timeframe $TF
             if ($result) { $allResults += $result; $result | Format-List }
         }
-        # Copy best params .set file
-        $setFile = Get-ChildItem "$Mql5Root\Profiles\Tester" -Filter "$EAName*.set" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($setFile) {
-            Copy-Item $setFile.FullName -Destination "$ResultsDir\$($setFile.Name)" -Force
-            Write-Host "  Best params: $ResultsDir\$($setFile.Name)" -ForegroundColor Green
+        $generatedSet = Export-OptimizationCacheResult -Name $EAName -Sym $Symbol -Timeframe $TF -StartTime $optStartTime
+        if (-not $generatedSet) {
+            $setFile = Get-ChildItem "$Mql5Root\Profiles\Tester" -Filter "$EAName*.set" -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($setFile) {
+                Copy-Item $setFile.FullName -Destination "$ResultsDir\$($setFile.Name)" -Force
+                Write-Host "  [SET-FALLBACK] Copied latest tester-profile set, not proven best pass: $ResultsDir\$($setFile.Name)" -ForegroundColor Yellow
+            } else {
+                Write-Warning "  [SET] No generated best .set available. Export from MT5 Optimization Results may still be required."
+            }
         }
         Remove-Item "$ExpertDir\$EAName.ex5" -ErrorAction SilentlyContinue
         Remove-Item "$ExpertDir\$EAName.mq5" -ErrorAction SilentlyContinue
@@ -352,7 +512,8 @@ if ($allResults.Count -gt 0) {
     $csvOut = "$ResultsDir\all_results.csv"
     $allResults | Export-Csv $csvOut -NoTypeInformation -Encoding UTF8 -Append
     Write-Host "`n  Results: $csvOut ($($allResults.Count) entries)" -ForegroundColor Green
-    & "$BaseDir\rank_results.ps1" -ResultsDir $ResultsDir
+    & "$BaseDir\rank_results.ps1" -ResultsDir $ResultsDir -MinTrades $RankMinTrades -MaxDD $RankMaxDD `
+        -MinPF $RankMinPF -MinTradesPerDay $RankMinTradesPerDay -TestDays $RankTestDays
 }
 
 Write-Host "`nPipeline complete!" -ForegroundColor Green
